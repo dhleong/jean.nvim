@@ -5,6 +5,7 @@ local CHIP_QUEUED = '⧗'
 local CHIP_DONE = '●'
 local CHIP_ERROR = '✗'
 local CHIP_DETACHED = '⚠'
+local CHIP_DRAFT = '✎'
 local NOTIFY_MAX_LINES = 5
 local NOTIFY_MAX_CHARS = 200
 local WATCH_DEBOUNCE_MS = 100
@@ -134,28 +135,48 @@ function Chip:_preview()
   return 'you: ' .. vim.trim(exchange.prompt:gsub('%s+', ' '))
 end
 
----@return string
-function Chip:_label()
-  local bufnr = self.thread.bufnr
-  local row = self:row()
-  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+---Room for a chip's text after the line's own text
+---@param bufnr number
+---@param line string
+---@return number
+local function chip_width(bufnr, line)
   local winid = vim.fn.bufwinid(bufnr)
   local width = winid == -1 and vim.o.columns or vim.api.nvim_win_get_width(winid)
   if winid ~= -1 then
     width = width - vim.fn.getwininfo(winid)[1].textoff
   end
+  return width - vim.fn.strdisplaywidth(line)
+end
 
-  -- space + status + space around the prompt
-  local available = width - vim.fn.strdisplaywidth(line) - 3
-  local prompt = self:_preview()
-  if vim.fn.strdisplaywidth(prompt) > available then
+---@param text string
+---@param available number display cells
+---@return string
+local function truncate(text, available)
+  if vim.fn.strdisplaywidth(text) > available then
     local chars = math.max(available - 1, 0)
-    while chars > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(prompt, 0, chars)) > available - 1 do
+    while chars > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, chars)) > available - 1 do
       chars = chars - 1
     end
-    prompt = available > 1 and vim.fn.strcharpart(prompt, 0, chars) .. '…' or ''
+    text = available > 1 and vim.fn.strcharpart(text, 0, chars) .. '…' or ''
   end
-  return ' ' .. self:status() .. (prompt == '' and '' or ' ' .. prompt)
+  return text
+end
+
+---Drafts of replies: thread id -> its buffer and text
+---@type table<string, {bufnr: number, text: string}>
+local thread_drafts = {}
+
+---@return string
+function Chip:_label()
+  local bufnr = self.thread.bufnr
+  local row = self:row()
+  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+  local draft = thread_drafts[self.thread.id] and (' ' .. CHIP_DRAFT) or ''
+
+  -- space + status + space around the prompt
+  local available = chip_width(bufnr, line) - 3 - vim.fn.strdisplaywidth(draft)
+  local prompt = truncate(self:_preview(), available)
+  return ' ' .. self:status() .. draft .. (prompt == '' and '' or ' ' .. prompt)
 end
 
 function Chip:render()
@@ -1130,9 +1151,25 @@ local draft_ns = vim.api.nvim_create_namespace('jean.inline.drafts')
 ---Drafts of new threads: bufnr -> draft extmark id (tracking the anchor line) -> text
 ---@type table<number, table<number, string>>
 local line_drafts = {}
----Drafts of replies: thread id -> its buffer and text
----@type table<string, {bufnr: number, text: string}>
-local thread_drafts = {}
+
+---Show a new-thread draft at the end of its line, like a thread chip
+---@param bufnr number
+---@param row number
+---@param id? number existing draft extmark
+---@param text string
+---@return number id
+local function render_draft(bufnr, row, id, text)
+  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+  local preview = vim.trim(text:gsub('%s+', ' '))
+  local label = ' ' .. CHIP_DRAFT .. ' draft: '
+  preview = truncate(preview, chip_width(bufnr, line) - vim.fn.strdisplaywidth(label) - 1)
+  return vim.api.nvim_buf_set_extmark(bufnr, draft_ns, row, 0, {
+    id = id,
+    invalidate = true,
+    virt_text = { { label .. preview, 'JeanChip' } },
+    virt_text_pos = 'eol',
+  })
+end
 
 vim.api.nvim_create_autocmd('BufWipeout', {
   group = vim.api.nvim_create_augroup('jean.inline.drafts', { clear = true }),
@@ -1187,9 +1224,14 @@ local function open_input(thread)
     local keep = vim.trim(text) ~= ''
     if thread then
       thread_drafts[thread.id] = keep and { bufnr = thread.bufnr, text = text } or nil
+      -- The chip goes if its buffer unloads (still valid) while the prompt is open
+      local chip = chips[thread.id]
+      if chip then
+        chip:render()
+      end
     elseif keep then
       local row = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, anchor, {})[1]
-      draft_id = draft_id or vim.api.nvim_buf_set_extmark(bufnr, draft_ns, row, 0, { invalidate = true })
+      draft_id = render_draft(bufnr, row, draft_id, text)
       line_drafts[bufnr] = line_drafts[bufnr] or {}
       line_drafts[bufnr][draft_id] = text
     elseif draft_id then
@@ -1281,23 +1323,39 @@ end
 
 ---@param forward boolean
 local function step(forward)
-  local list = buffer_chips(vim.api.nvim_get_current_buf())
-  if #list == 0 then
+  local bufnr = vim.api.nvim_get_current_buf()
+  local stops = vim.tbl_map(function(chip)
+    return { row = chip:row(), thread = chip.thread }
+  end, buffer_chips(bufnr))
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, draft_ns, 0, -1, { details = true })) do
+    -- A row with a thread chip is already a stop (and prompts there reply)
+    if not mark[4].invalid and not chip_at(bufnr, mark[2]) then
+      stops[#stops + 1] = { row = mark[2] }
+    end
+  end
+  if #stops == 0 then
     vim.notify('No threads in this buffer', vim.log.levels.WARN, { title = 'Jean' })
     return
   end
+  table.sort(stops, function(a, b)
+    return a.row < b.row
+  end)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local target
   if forward then
-    target = vim.iter(list):find(function(chip)
-      return chip:row() > row
-    end) or list[1]
+    target = vim.iter(stops):find(function(stop)
+      return stop.row > row
+    end) or stops[1]
   else
-    target = vim.iter(list):rev():find(function(chip)
-      return chip:row() < row
-    end) or list[#list]
+    target = vim.iter(stops):rev():find(function(stop)
+      return stop.row < row
+    end) or stops[#stops]
   end
-  M.jump(target.thread)
+  if target.thread then
+    M.jump(target.thread)
+  else
+    vim.api.nvim_win_set_cursor(0, { target.row + 1, 0 })
+  end
 end
 
 function M.next_thread()

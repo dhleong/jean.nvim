@@ -687,4 +687,143 @@ t.test('reply drafts are per thread', function()
   teardown()
 end)
 
+---@param bufnr number
+---@return string[] draft chip labels, in row order, skipping invalidated ones
+local function draft_chips(bufnr)
+  local ns = vim.api.nvim_create_namespace('jean.inline.drafts')
+  local labels = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })) do
+    if not mark[4].invalid then
+      labels[#labels + 1] = mark[4].virt_text[1][1]
+    end
+  end
+  return labels
+end
+
+t.test('a cancelled prompt shows a draft chip that follows its line', function()
+  setup()
+  local bufnr = open_file({ 'one', 'two' })
+  draft_on(2, 'half  typed\nthought')
+  t.eq({ ' ✎ draft: half typed thought' }, draft_chips(bufnr))
+  vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { 'new' })
+  local ns = vim.api.nvim_create_namespace('jean.inline.drafts')
+  t.eq(2, vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, {})[1][2])
+  draft_on(3, 'edited')
+  t.eq({ ' ✎ draft: edited' }, draft_chips(bufnr))
+  teardown()
+end)
+
+t.test('a draft chip goes when the draft is submitted, emptied or its line deleted', function()
+  setup()
+  local bufnr = open_file({ 'one', 'two', 'three' })
+  local win = vim.api.nvim_get_current_win()
+  draft_on(1, 'draft')
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  press('<cr>')
+  back_to(win)
+  t.eq({}, draft_chips(bufnr))
+  t.eq(1, #chips(bufnr))
+
+  draft_on(2, 'to be emptied')
+  draft_on(2, '')
+  t.eq({}, draft_chips(bufnr))
+
+  draft_on(3, 'doomed')
+  t.eq(1, #draft_chips(bufnr))
+  vim.api.nvim_buf_set_lines(bufnr, 2, 3, false, {})
+  t.eq({}, draft_chips(bufnr))
+  teardown()
+end)
+
+t.test('a reply draft marks its thread chip', function()
+  local Fake = setup()
+  local bufnr = open_file({ 'one' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  back_to(win)
+  local provider = Fake.instances[1]
+  provider:emit({ type = 'text', text = 'answer' })
+  provider:emit({ type = 'done' })
+  t.flush()
+  t.eq({ ' ● answer' }, chips(bufnr))
+
+  draft_on(1, 'more')
+  t.eq({ ' ● ✎ answer' }, chips(bufnr))
+  draft_on(1, '')
+  t.eq({ ' ● answer' }, chips(bufnr))
+  teardown()
+end)
+
+t.test('next and prev thread also stop on draft lines', function()
+  local Fake = setup()
+  open_file({ 'one', 'two', 'three', 'four' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  back_to(win)
+  Fake.instances[1]:emit({ type = 'done' })
+  t.flush()
+  draft_on(3, 'draft')
+
+  local function cursor_after(motion)
+    require('jean')[motion]()
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    back_to(win)
+    return row
+  end
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  t.eq(3, cursor_after('next_thread'))
+  t.eq(1, cursor_after('next_thread'))
+  t.eq(3, cursor_after('prev_thread'))
+  t.eq(1, cursor_after('prev_thread'))
+  teardown()
+end)
+
+t.test('closing a reply prompt after its thread chip went does not error', function()
+  local Fake = setup()
+  local bufnr = open_file({ 'one' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  back_to(win)
+  Fake.instances[1]:emit({ type = 'done' })
+  t.flush()
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'pending reply' })
+  -- The chip is dropped on unload; the buffer itself stays valid
+  vim.api.nvim_exec_autocmds('BufUnload', { buffer = bufnr })
+  t.eq({}, chips(bufnr))
+  press('<esc>')
+  teardown()
+end)
+
+t.test('a draft on a thread row is not a separate stop', function()
+  local Fake = setup()
+  local bufnr = open_file({ 'one', 'two', 'three', 'four' })
+  local win = vim.api.nvim_get_current_win()
+  draft_on(2, 'draft')
+  draft_on(4, 'other')
+  ask(1, 'first')
+  back_to(win)
+  Fake.instances[1]:emit({ type = 'done' })
+  t.flush()
+  -- Joining moves the draft onto the thread's row
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.cmd('normal! J')
+  t.eq(2, #draft_chips(bufnr))
+
+  local function cursor_after(motion)
+    require('jean')[motion]()
+    back_to(win)
+    return vim.api.nvim_win_get_cursor(win)[1]
+  end
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  t.eq(1, cursor_after('next_thread'))
+  t.eq(true, chips(bufnr)[1] ~= nil)
+  t.eq(3, cursor_after('next_thread'))
+  t.eq(1, cursor_after('prev_thread'))
+  t.eq(3, cursor_after('prev_thread'))
+  teardown()
+end)
+
 t.finish()
