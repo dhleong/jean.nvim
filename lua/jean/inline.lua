@@ -987,11 +987,20 @@ end
 PromptInput.resize = resize_float
 Mini.resize = resize_float
 
+---Remember the input's text: the buffer is gone by the time a scheduled close runs
+function PromptInput:read()
+  if vim.api.nvim_buf_is_valid(self.bufnr) then
+    self.text = table.concat(vim.api.nvim_buf_get_lines(self.bufnr, 0, -1, false), '\n')
+  end
+end
+
 function PromptInput:close()
   if self.closed then
     return
   end
   self.closed = true
+  self:read()
+  self.on_close(self.text)
   vim.cmd.stopinsert()
   if vim.api.nvim_win_is_valid(self.winid) then
     vim.api.nvim_win_close(self.winid, true)
@@ -1005,13 +1014,21 @@ function PromptInput:close()
   vim.api.nvim_del_augroup_by_id(self.augroup)
 end
 
----@param on_submit fun(text: string, screen_row: number, screen_col: number)
----@param on_cancel fun()
----@param exchange? ThreadExchange the thread's latest exchange, shown above the input
+---@class JeanPromptInputOpts
+---@field on_submit fun(text: string, screen_row: number, screen_col: number)
+---@field on_cancel fun()
+---@field on_close fun(text: string) called once with the input's text however it closes
+---@field exchange? ThreadExchange the thread's latest exchange, shown above the input
+---@field initial? string text to start the input with
+
+---@param opts JeanPromptInputOpts
 ---@return JeanPromptInput
-function PromptInput:new(on_submit, on_cancel, exchange)
+function PromptInput:new(opts)
+  local on_submit, on_cancel, on_close, exchange, initial =
+    opts.on_submit, opts.on_cancel, opts.on_close, opts.exchange, opts.initial
   local pos = vim.fn.screenpos(0, vim.fn.line('.'), vim.fn.col('.'))
   local instance = setmetatable({
+    on_close = on_close,
     closed = false,
     screen_row = pos.row - 1,
     screen_col = pos.col - 1,
@@ -1042,6 +1059,10 @@ function PromptInput:new(on_submit, on_cancel, exchange)
   vim.wo[instance.winid].winhighlight = 'Normal:NormalFloat'
   vim.wo[instance.winid].statuscolumn = PROMPT_STATUSCOLUMN
   vim.wo[instance.winid].smoothscroll = false
+  if initial then
+    vim.api.nvim_buf_set_lines(instance.bufnr, 0, -1, false, vim.split(initial, '\n'))
+    vim.api.nvim_win_set_cursor(instance.winid, { vim.api.nvim_buf_line_count(instance.bufnr), #initial })
+  end
   instance:resize()
 
   instance.augroup = vim.api.nvim_create_augroup('jean.inline.prompt', { clear = true })
@@ -1052,23 +1073,25 @@ function PromptInput:new(on_submit, on_cancel, exchange)
       instance:resize()
     end,
   })
+  -- Losing the window is a cancel, unless a submit or cancel closed it first
+  local function lost()
+    instance:read()
+    vim.schedule(function()
+      if not instance.closed then
+        instance:close()
+        on_cancel()
+      end
+    end)
+  end
   vim.api.nvim_create_autocmd('WinClosed', {
     group = instance.augroup,
     pattern = tostring(instance.winid),
-    callback = function()
-      vim.schedule(function()
-        instance:close()
-      end)
-    end,
+    callback = lost,
   })
   vim.api.nvim_create_autocmd('WinLeave', {
     group = instance.augroup,
     buffer = instance.bufnr,
-    callback = function()
-      vim.schedule(function()
-        instance:close()
-      end)
-    end,
+    callback = lost,
   })
 
   local function submit_input()
@@ -1099,9 +1122,29 @@ function PromptInput:new(on_submit, on_cancel, exchange)
   vim.keymap.set('n', '<esc>', cancel, vim.tbl_extend('force', opts, { desc = 'Cancel prompt' }))
   vim.keymap.set('n', 'q', cancel, vim.tbl_extend('force', opts, { desc = 'Cancel prompt' }))
 
-  vim.cmd.startinsert()
+  vim.cmd.startinsert({ bang = true })
   return instance
 end
+
+local draft_ns = vim.api.nvim_create_namespace('jean.inline.drafts')
+---Drafts of new threads: bufnr -> draft extmark id (tracking the anchor line) -> text
+---@type table<number, table<number, string>>
+local line_drafts = {}
+---Drafts of replies: thread id -> its buffer and text
+---@type table<string, {bufnr: number, text: string}>
+local thread_drafts = {}
+
+vim.api.nvim_create_autocmd('BufWipeout', {
+  group = vim.api.nvim_create_augroup('jean.inline.drafts', { clear = true }),
+  callback = function(args)
+    line_drafts[args.buf] = nil
+    for id, draft in pairs(thread_drafts) do
+      if draft.bufnr == args.buf then
+        thread_drafts[id] = nil
+      end
+    end
+  end,
+})
 
 
 local M = {}
@@ -1122,23 +1165,64 @@ local function open_input(thread)
   -- Tracks the anchor line through edits made while the prompt is open
   local anchor = not thread and vim.api.nvim_buf_set_extmark(bufnr, ns, vim.fn.line('.') - 1, 0, {}) or nil
 
-  PromptInput:new(function(text, _, screen_col)
-    if anchor then
+  local draft_id, initial
+  if thread then
+    initial = thread_drafts[thread.id] and thread_drafts[thread.id].text
+  else
+    local row = vim.fn.line('.') - 1
+    -- A draft whose line was deleted is invalid (until undo): don't hand it to the next line
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, draft_ns, { row, 0 }, { row, -1 }, { details = true })) do
+      if not mark[4].invalid then
+        draft_id = mark[1]
+        break
+      end
+    end
+    initial = draft_id and line_drafts[bufnr][draft_id]
+  end
+
+  local function set_draft(text)
+    if not vim.api.nvim_buf_is_valid(bufnr) then
+      return
+    end
+    local keep = vim.trim(text) ~= ''
+    if thread then
+      thread_drafts[thread.id] = keep and { bufnr = thread.bufnr, text = text } or nil
+    elseif keep then
       local row = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, anchor, {})[1]
-      vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
-      thread = T.create({
-        path = vim.api.nvim_buf_get_name(bufnr),
-        bufnr = bufnr,
-        row = row + 1,
-        text = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1],
-      })
+      draft_id = draft_id or vim.api.nvim_buf_set_extmark(bufnr, draft_ns, row, 0, { invalidate = true })
+      line_drafts[bufnr] = line_drafts[bufnr] or {}
+      line_drafts[bufnr][draft_id] = text
+    elseif draft_id then
+      vim.api.nvim_buf_del_extmark(bufnr, draft_ns, draft_id)
+      line_drafts[bufnr][draft_id] = nil
+      draft_id = nil
     end
-    submit(session, assert(thread), text, screen_col)
-  end, function()
-    if anchor then
-      vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
-    end
-  end, thread and thread.exchanges[#thread.exchanges])
+  end
+
+  PromptInput:new({
+    on_submit = function(text, _, screen_col)
+      set_draft('')
+      if anchor then
+        local row = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, anchor, {})[1]
+        vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
+        thread = T.create({
+          path = vim.api.nvim_buf_get_name(bufnr),
+          bufnr = bufnr,
+          row = row + 1,
+          text = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1],
+        })
+      end
+      submit(session, assert(thread), text, screen_col)
+    end,
+    on_cancel = function()
+      if anchor and vim.api.nvim_buf_is_valid(bufnr) then
+        vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
+      end
+    end,
+    on_close = set_draft,
+    exchange = thread and thread.exchanges[#thread.exchanges],
+    initial = initial,
+  })
 end
 
 reply = function(thread)
