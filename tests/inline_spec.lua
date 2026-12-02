@@ -266,6 +266,31 @@ t.test('a new thread input has no context', function()
   teardown()
 end)
 
+t.test('a float opened relative to the cursor lands on it after the input grows', function()
+  setup()
+  open_file({ 'one' })
+  require('jean').prompt_inline()
+  local input = vim.api.nvim_get_current_win()
+  -- A completion accept inserts past the input's edge, and the completion plugin
+  -- places its menu (validating the cursor, which scrolls the 1-row input) before
+  -- the input resizes
+  local text = string.rep('x', 40)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { text })
+  vim.api.nvim_win_set_cursor(input, { 1, #text - 1 })
+  vim.fn.wincol()
+  vim.cmd.doautocmd('TextChanged')
+  local menu = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), false, {
+    relative = 'cursor',
+    row = 0,
+    col = 0,
+    width = 1,
+    height = 1,
+  })
+  local pos = vim.fn.screenpos(input, 1, #text)
+  t.eq({ pos.row, pos.col }, vim.fn.win_screenpos(menu))
+  teardown()
+end)
+
 t.test('next/prev thread follow row order and wrap', function()
   setup()
   open_file({ 'a', 'b', 'c', 'd', 'e' })

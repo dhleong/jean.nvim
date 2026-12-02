@@ -923,9 +923,8 @@ local function resize_float(self)
   for _, line in ipairs(vim.api.nvim_buf_get_lines(self.bufnr, 0, -1, false)) do
     text_width = math.max(text_width, vim.fn.strdisplaywidth(line))
   end
-  -- Two spare columns: with one, a new character briefly pushes the cursor past the
-  -- edge before this resize runs, and Neovim leaves it drawn in the wrong place
-  local width = math.min(math.max(text_width + 2, PROMPT_MIN_WIDTH), max_width)
+  -- One spare column for the insert cursor after the last character
+  local width = math.min(math.max(text_width + 1, PROMPT_MIN_WIDTH), max_width)
   local config = vim.api.nvim_win_get_config(self.winid)
   if config.width ~= width + CARET_WIDTH then
     vim.api.nvim_win_set_width(self.winid, width + CARET_WIDTH)
@@ -953,16 +952,21 @@ local function resize_float(self)
         col = col,
       })
     end
-    if height <= self.max_height then
-      -- Neovim scrolled before the window grew (or skipcol-scrolled within line 1);
-      -- show the first line again.
-      local view = vim.api.nvim_win_call(self.winid, vim.fn.winsaveview)
-      if view.topline ~= 1 or view.skipcol ~= 0 then
-        vim.api.nvim_win_call(self.winid, function()
-          vim.fn.winrestview({ topline = 1, skipcol = 0 })
-        end)
+    vim.api.nvim_win_call(self.winid, function()
+      local view = vim.fn.winsaveview()
+      if height <= self.max_height then
+        -- Neovim scrolled before the window grew (or skipcol-scrolled within line 1);
+        -- show the first line again.
+        view.topline, view.skipcol = 1, 0
       end
-    end
+      -- After a resize Neovim keeps the cursor's old spot in the window (or, when it
+      -- drops a skipcol scroll, computes it from that scroll) until the next redraw.
+      -- Restoring the view invalidates it and winline() recomputes it, so the cursor
+      -- and floats placed relative to it before then (blink.cmp's menu on
+      -- CursorMovedI/WinResized) land where the text is.
+      vim.fn.winrestview(view)
+      vim.fn.winline()
+    end)
   end
 
   apply(math.min(height, self.max_height))
