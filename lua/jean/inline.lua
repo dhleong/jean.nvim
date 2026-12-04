@@ -5,10 +5,12 @@ local CHIP_QUEUED = '⧗'
 local CHIP_DONE = '●'
 local CHIP_ERROR = '✗'
 local CHIP_DETACHED = '⚠'
+local CHIP_DRAFT = '✎'
 local NOTIFY_MAX_LINES = 5
 local NOTIFY_MAX_CHARS = 200
 local WATCH_DEBOUNCE_MS = 100
 
+local Color = require('jean.color')
 local T = require('jean.threads')
 
 local ns = vim.api.nvim_create_namespace('jean.inline')
@@ -32,9 +34,36 @@ local CARET_WIDTH = vim.fn.strdisplaywidth(CARET) + 3
 local CARET_PADDING = string.rep(' ', vim.fn.strdisplaywidth(CARET))
 
 vim.api.nvim_set_hl(0, 'JeanPromptCaret', { link = 'PmenuSel', default = true })
-vim.api.nvim_set_hl(0, 'JeanResponseCaret', { link = 'Pmenu', default = true })
+vim.api.nvim_set_hl(0, 'JeanResponseCaret', { link = 'JeanResponse', default = true })
 vim.api.nvim_set_hl(0, 'JeanChip', { link = 'DiagnosticVirtualTextInfo', default = true })
 vim.api.nvim_set_hl(0, 'JeanChipSelected', { link = 'PmenuSel', default = true })
+
+local response_bg_set
+
+---Define JeanResponse unless the user or colorscheme did; a value jean set earlier is recomputed
+local function update_response_hl()
+  local current = vim.api.nvim_get_hl(0, { name = 'JeanResponse', link = true })
+  if next(current) ~= nil and current.bg ~= response_bg_set then
+    return
+  end
+  response_bg_set = Color.response_bg()
+  vim.api.nvim_set_hl(0, 'JeanResponse', { bg = response_bg_set })
+end
+
+update_response_hl()
+vim.api.nvim_create_autocmd('ColorScheme', { group = augroup, callback = update_response_hl })
+
+local response_ns = vim.api.nvim_create_namespace('jean.inline.response')
+
+---Tint agent output rows of a mini or context buffer
+---@param bufnr number
+---@param output_rows table<number, true> 1-indexed buffer lines
+local function tint_output(bufnr, output_rows)
+  vim.api.nvim_buf_clear_namespace(bufnr, response_ns, 0, -1)
+  for row in pairs(output_rows) do
+    vim.api.nvim_buf_set_extmark(bufnr, response_ns, row - 1, 0, { line_hl_group = 'JeanResponse' })
+  end
+end
 
 ---@type JeanMini
 local Mini
@@ -134,28 +163,48 @@ function Chip:_preview()
   return 'you: ' .. vim.trim(exchange.prompt:gsub('%s+', ' '))
 end
 
----@return string
-function Chip:_label()
-  local bufnr = self.thread.bufnr
-  local row = self:row()
-  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+---Room for a chip's text after the line's own text
+---@param bufnr number
+---@param line string
+---@return number
+local function chip_width(bufnr, line)
   local winid = vim.fn.bufwinid(bufnr)
   local width = winid == -1 and vim.o.columns or vim.api.nvim_win_get_width(winid)
   if winid ~= -1 then
     width = width - vim.fn.getwininfo(winid)[1].textoff
   end
+  return width - vim.fn.strdisplaywidth(line)
+end
 
-  -- space + status + space around the prompt
-  local available = width - vim.fn.strdisplaywidth(line) - 3
-  local prompt = self:_preview()
-  if vim.fn.strdisplaywidth(prompt) > available then
+---@param text string
+---@param available number display cells
+---@return string
+local function truncate(text, available)
+  if vim.fn.strdisplaywidth(text) > available then
     local chars = math.max(available - 1, 0)
-    while chars > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(prompt, 0, chars)) > available - 1 do
+    while chars > 0 and vim.fn.strdisplaywidth(vim.fn.strcharpart(text, 0, chars)) > available - 1 do
       chars = chars - 1
     end
-    prompt = available > 1 and vim.fn.strcharpart(prompt, 0, chars) .. '…' or ''
+    text = available > 1 and vim.fn.strcharpart(text, 0, chars) .. '…' or ''
   end
-  return ' ' .. self:status() .. (prompt == '' and '' or ' ' .. prompt)
+  return text
+end
+
+---Drafts of replies: thread id -> its buffer and text
+---@type table<string, {bufnr: number, text: string}>
+local thread_drafts = {}
+
+---@return string
+function Chip:_label()
+  local bufnr = self.thread.bufnr
+  local row = self:row()
+  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+  local draft = thread_drafts[self.thread.id] and (' ' .. CHIP_DRAFT) or ''
+
+  -- space + status + space around the prompt
+  local available = chip_width(bufnr, line) - 3 - vim.fn.strdisplaywidth(draft)
+  local prompt = truncate(self:_preview(), available)
+  return ' ' .. self:status() .. draft .. (prompt == '' and '' or ' ' .. prompt)
 end
 
 function Chip:render()
@@ -624,6 +673,7 @@ end
 ---@field above boolean
 ---@field max_height number
 ---@field prompt_rows table<number, 'start'|'rest'> buffer lines holding a prompt
+---@field output_rows table<number, true> buffer lines holding agent output
 ---@field input number[] first and last line of the latest prompt
 ---@field closed boolean
 ---@field following boolean scroll to the latest content on refresh until the user moves the cursor
@@ -643,11 +693,28 @@ function Mini:_lines()
   local thread = chip.thread
   local lines = {}
   local prompt_rows = {}
-  local function add(text)
-    if #lines > 0 then
+  local output_rows = {}
+  local padded = false
+  ---@param text string
+  ---@param output? boolean agent output, as opposed to a prompt or a status line
+  local function add(text, output)
+    local first = #lines + 1
+    if #lines > 0 and not padded then
       lines[#lines + 1] = ''
     end
+    padded = false
     vim.list_extend(lines, vim.split(text, '\n'))
+    if output then
+      for row = first, #lines do
+        output_rows[row] = true
+      end
+    end
+  end
+  ---Close a run of output with a tinted blank row that also separates it from what follows
+  local function pad_output()
+    lines[#lines + 1] = ''
+    output_rows[#lines] = true
+    padded = true
   end
 
   for _, exchange in ipairs(thread.exchanges) do
@@ -658,10 +725,13 @@ function Mini:_lines()
     end
     self.input = { first, #lines }
     for _, block in ipairs(exchange.blocks) do
-      add(block.text)
+      add(block.text, true)
     end
     if exchange.error then
-      add(exchange.error)
+      add(exchange.error, true)
+    end
+    if #exchange.blocks > 0 or exchange.error then
+      pad_output()
     end
     if exchange.status == 'queued' or exchange.status == 'running' then
       add(exchange.status == 'running' and chip.frame or CHIP_QUEUED)
@@ -671,6 +741,7 @@ function Mini:_lines()
     add(CHIP_DETACHED .. ' detached from: ' .. thread.anchor_text)
   end
   self.prompt_rows = prompt_rows
+  self.output_rows = output_rows
   return lines
 end
 
@@ -691,6 +762,7 @@ function Mini:refresh()
   vim.bo[self.bufnr].modifiable = true
   vim.api.nvim_buf_set_lines(self.bufnr, 0, -1, false, self:_lines())
   vim.bo[self.bufnr].modifiable = false
+  tint_output(self.bufnr, self.output_rows)
   self:resize()
   if self.following then
     vim.api.nvim_win_call(self.winid, function()
@@ -730,6 +802,7 @@ function Mini:new(chip, screen_row, screen_col, at_input)
     closed = false,
     following = true,
     prompt_rows = {},
+    output_rows = {},
     input = { 1, 1 },
     leaving = false,
     screen_row = screen_row,
@@ -832,6 +905,7 @@ end
 ---@field width number including the caret strip
 ---@field height number
 ---@field prompt_rows table<number, 'start'|'rest'>
+---@field output_rows table<number, true>
 
 ---@type table<number, JeanPromptContext> by window id
 local contexts = {}
@@ -839,18 +913,27 @@ local contexts = {}
 local CONTEXT_MAX_HEIGHT_RATIO = 0.4
 
 ---@param exchange ThreadExchange
----@return string[] lines, table<number, 'start'|'rest'> prompt_rows
+---@return string[] lines, table<number, 'start'|'rest'> prompt_rows, table<number, true> output_rows
 local function exchange_lines(exchange)
   local lines = vim.split(exchange.prompt, '\n')
   local prompt_rows = {}
+  local output_rows = {}
   for row = 1, #lines do
     prompt_rows[row] = row == 1 and 'start' or 'rest'
   end
   for _, block in ipairs(exchange.blocks) do
     lines[#lines + 1] = ''
-    vim.list_extend(lines, vim.split(block.text, '\n'))
+    output_rows[#lines] = true
+    for _, text in ipairs(vim.split(block.text, '\n')) do
+      lines[#lines + 1] = text
+      output_rows[#lines] = true
+    end
   end
-  return lines, prompt_rows
+  if #exchange.blocks > 0 then
+    lines[#lines + 1] = ''
+    output_rows[#lines] = true
+  end
+  return lines, prompt_rows, output_rows
 end
 
 ---Open the context float, unfocused and scrolled to its end; it is placed by `resize_float`
@@ -858,7 +941,7 @@ end
 ---@param max_height number rows available to the context and the input together
 ---@return JeanPromptContext|nil nil when there is no room for it above one input row
 local function open_context(exchange, max_height)
-  local lines, prompt_rows = exchange_lines(exchange)
+  local lines, prompt_rows, output_rows = exchange_lines(exchange)
   local text_width = 0
   for _, line in ipairs(lines) do
     text_width = math.max(text_width, vim.fn.strdisplaywidth(line))
@@ -875,6 +958,7 @@ local function open_context(exchange, max_height)
   vim.bo[bufnr].bufhidden = 'wipe'
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   vim.bo[bufnr].modifiable = false
+  tint_output(bufnr, output_rows)
   local winid = vim.api.nvim_open_win(bufnr, false, {
     relative = 'editor',
     style = 'minimal',
@@ -898,7 +982,14 @@ local function open_context(exchange, max_height)
     vim.cmd.normal({ 'zb', bang = true })
   end)
 
-  local context = { bufnr = bufnr, winid = winid, width = width + CARET_WIDTH, height = height, prompt_rows = prompt_rows }
+  local context = {
+    bufnr = bufnr,
+    winid = winid,
+    width = width + CARET_WIDTH,
+    height = height,
+    prompt_rows = prompt_rows,
+    output_rows = output_rows,
+  }
   contexts[winid] = context
   return context
 end
@@ -923,9 +1014,8 @@ local function resize_float(self)
   for _, line in ipairs(vim.api.nvim_buf_get_lines(self.bufnr, 0, -1, false)) do
     text_width = math.max(text_width, vim.fn.strdisplaywidth(line))
   end
-  -- Two spare columns: with one, a new character briefly pushes the cursor past the
-  -- edge before this resize runs, and Neovim leaves it drawn in the wrong place
-  local width = math.min(math.max(text_width + 2, PROMPT_MIN_WIDTH), max_width)
+  -- One spare column for the insert cursor after the last character
+  local width = math.min(math.max(text_width + 1, PROMPT_MIN_WIDTH), max_width)
   local config = vim.api.nvim_win_get_config(self.winid)
   if config.width ~= width + CARET_WIDTH then
     vim.api.nvim_win_set_width(self.winid, width + CARET_WIDTH)
@@ -953,16 +1043,21 @@ local function resize_float(self)
         col = col,
       })
     end
-    if height <= self.max_height then
-      -- Neovim scrolled before the window grew (or skipcol-scrolled within line 1);
-      -- show the first line again.
-      local view = vim.api.nvim_win_call(self.winid, vim.fn.winsaveview)
-      if view.topline ~= 1 or view.skipcol ~= 0 then
-        vim.api.nvim_win_call(self.winid, function()
-          vim.fn.winrestview({ topline = 1, skipcol = 0 })
-        end)
+    vim.api.nvim_win_call(self.winid, function()
+      local view = vim.fn.winsaveview()
+      if height <= self.max_height then
+        -- Neovim scrolled before the window grew (or skipcol-scrolled within line 1);
+        -- show the first line again.
+        view.topline, view.skipcol = 1, 0
       end
-    end
+      -- After a resize Neovim keeps the cursor's old spot in the window (or, when it
+      -- drops a skipcol scroll, computes it from that scroll) until the next redraw.
+      -- Restoring the view invalidates it and winline() recomputes it, so the cursor
+      -- and floats placed relative to it before then (blink.cmp's menu on
+      -- CursorMovedI/WinResized) land where the text is.
+      vim.fn.winrestview(view)
+      vim.fn.winline()
+    end)
   end
 
   apply(math.min(height, self.max_height))
@@ -983,11 +1078,20 @@ end
 PromptInput.resize = resize_float
 Mini.resize = resize_float
 
+---Remember the input's text: the buffer is gone by the time a scheduled close runs
+function PromptInput:read()
+  if vim.api.nvim_buf_is_valid(self.bufnr) then
+    self.text = table.concat(vim.api.nvim_buf_get_lines(self.bufnr, 0, -1, false), '\n')
+  end
+end
+
 function PromptInput:close()
   if self.closed then
     return
   end
   self.closed = true
+  self:read()
+  self.on_close(self.text)
   vim.cmd.stopinsert()
   if vim.api.nvim_win_is_valid(self.winid) then
     vim.api.nvim_win_close(self.winid, true)
@@ -1001,13 +1105,21 @@ function PromptInput:close()
   vim.api.nvim_del_augroup_by_id(self.augroup)
 end
 
----@param on_submit fun(text: string, screen_row: number, screen_col: number)
----@param on_cancel fun()
----@param exchange? ThreadExchange the thread's latest exchange, shown above the input
+---@class JeanPromptInputOpts
+---@field on_submit fun(text: string, screen_row: number, screen_col: number)
+---@field on_cancel fun()
+---@field on_close fun(text: string) called once with the input's text however it closes
+---@field exchange? ThreadExchange the thread's latest exchange, shown above the input
+---@field initial? string text to start the input with
+
+---@param opts JeanPromptInputOpts
 ---@return JeanPromptInput
-function PromptInput:new(on_submit, on_cancel, exchange)
+function PromptInput:new(opts)
+  local on_submit, on_cancel, on_close, exchange, initial =
+    opts.on_submit, opts.on_cancel, opts.on_close, opts.exchange, opts.initial
   local pos = vim.fn.screenpos(0, vim.fn.line('.'), vim.fn.col('.'))
   local instance = setmetatable({
+    on_close = on_close,
     closed = false,
     screen_row = pos.row - 1,
     screen_col = pos.col - 1,
@@ -1038,6 +1150,10 @@ function PromptInput:new(on_submit, on_cancel, exchange)
   vim.wo[instance.winid].winhighlight = 'Normal:NormalFloat'
   vim.wo[instance.winid].statuscolumn = PROMPT_STATUSCOLUMN
   vim.wo[instance.winid].smoothscroll = false
+  if initial then
+    vim.api.nvim_buf_set_lines(instance.bufnr, 0, -1, false, vim.split(initial, '\n'))
+    vim.api.nvim_win_set_cursor(instance.winid, { vim.api.nvim_buf_line_count(instance.bufnr), #initial })
+  end
   instance:resize()
 
   instance.augroup = vim.api.nvim_create_augroup('jean.inline.prompt', { clear = true })
@@ -1048,23 +1164,25 @@ function PromptInput:new(on_submit, on_cancel, exchange)
       instance:resize()
     end,
   })
+  -- Losing the window is a cancel, unless a submit or cancel closed it first
+  local function lost()
+    instance:read()
+    vim.schedule(function()
+      if not instance.closed then
+        instance:close()
+        on_cancel()
+      end
+    end)
+  end
   vim.api.nvim_create_autocmd('WinClosed', {
     group = instance.augroup,
     pattern = tostring(instance.winid),
-    callback = function()
-      vim.schedule(function()
-        instance:close()
-      end)
-    end,
+    callback = lost,
   })
   vim.api.nvim_create_autocmd('WinLeave', {
     group = instance.augroup,
     buffer = instance.bufnr,
-    callback = function()
-      vim.schedule(function()
-        instance:close()
-      end)
-    end,
+    callback = lost,
   })
 
   local function submit_input()
@@ -1095,20 +1213,65 @@ function PromptInput:new(on_submit, on_cancel, exchange)
   vim.keymap.set('n', '<esc>', cancel, vim.tbl_extend('force', opts, { desc = 'Cancel prompt' }))
   vim.keymap.set('n', 'q', cancel, vim.tbl_extend('force', opts, { desc = 'Cancel prompt' }))
 
-  vim.cmd.startinsert()
+  vim.cmd.startinsert({ bang = true })
   return instance
 end
+
+local draft_ns = vim.api.nvim_create_namespace('jean.inline.drafts')
+---Drafts of new threads: bufnr -> draft extmark id (tracking the anchor line) -> text
+---@type table<number, table<number, string>>
+local line_drafts = {}
+
+---Show a new-thread draft at the end of its line, like a thread chip
+---@param bufnr number
+---@param row number
+---@param id? number existing draft extmark
+---@param text string
+---@return number id
+local function render_draft(bufnr, row, id, text)
+  local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+  local preview = vim.trim(text:gsub('%s+', ' '))
+  local label = ' ' .. CHIP_DRAFT .. ' draft: '
+  preview = truncate(preview, chip_width(bufnr, line) - vim.fn.strdisplaywidth(label) - 1)
+  return vim.api.nvim_buf_set_extmark(bufnr, draft_ns, row, 0, {
+    id = id,
+    invalidate = true,
+    virt_text = { { label .. preview, 'JeanChip' } },
+    virt_text_pos = 'eol',
+  })
+end
+
+vim.api.nvim_create_autocmd('BufWipeout', {
+  group = vim.api.nvim_create_augroup('jean.inline.drafts', { clear = true }),
+  callback = function(args)
+    line_drafts[args.buf] = nil
+    for id, draft in pairs(thread_drafts) do
+      if draft.bufnr == args.buf then
+        thread_drafts[id] = nil
+      end
+    end
+  end,
+})
 
 
 local M = {}
 
----Statuscolumn of a mini window: the caret strip marks each prompt as user input
+---Statuscolumn of a mini window: the caret strip marks each prompt as user input, and agent
+---output keeps its tint through the strip and the gap
 ---@return string
 function M._mini_statuscolumn()
-  local kind = (minis[vim.g.statusline_winid] or contexts[vim.g.statusline_winid]).prompt_rows[vim.v.lnum]
+  local window = minis[vim.g.statusline_winid] or contexts[vim.g.statusline_winid]
+  local kind = window.prompt_rows[vim.v.lnum]
   local caret = kind == 'start' and vim.v.virtnum == 0 and CARET or CARET_PADDING
-  return (kind and '%#JeanPromptCaret#' or '%#JeanResponseCaret#') .. ' ' .. caret .. ' %* '
+  if kind then
+    return '%#JeanPromptCaret# ' .. caret .. ' %* '
+  end
+  if window.output_rows[vim.v.lnum] then
+    return '%#JeanResponseCaret# ' .. caret .. ' %#JeanResponse# '
+  end
+  return '%* ' .. caret .. ' %* '
 end
+
 
 ---Open the prompt input at the cursor: a reply in `thread`, or a new thread on the cursor line
 ---@param thread? Thread
@@ -1118,23 +1281,69 @@ local function open_input(thread)
   -- Tracks the anchor line through edits made while the prompt is open
   local anchor = not thread and vim.api.nvim_buf_set_extmark(bufnr, ns, vim.fn.line('.') - 1, 0, {}) or nil
 
-  PromptInput:new(function(text, _, screen_col)
-    if anchor then
+  local draft_id, initial
+  if thread then
+    initial = thread_drafts[thread.id] and thread_drafts[thread.id].text
+  else
+    local row = vim.fn.line('.') - 1
+    -- A draft whose line was deleted is invalid (until undo): don't hand it to the next line
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, draft_ns, { row, 0 }, { row, -1 }, { details = true })) do
+      if not mark[4].invalid then
+        draft_id = mark[1]
+        break
+      end
+    end
+    initial = draft_id and line_drafts[bufnr][draft_id]
+  end
+
+  local function set_draft(text)
+    if not vim.api.nvim_buf_is_valid(bufnr) then
+      return
+    end
+    local keep = vim.trim(text) ~= ''
+    if thread then
+      thread_drafts[thread.id] = keep and { bufnr = thread.bufnr, text = text } or nil
+      -- The chip goes if its buffer unloads (still valid) while the prompt is open
+      local chip = chips[thread.id]
+      if chip then
+        chip:render()
+      end
+    elseif keep then
       local row = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, anchor, {})[1]
-      vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
-      thread = T.create({
-        path = vim.api.nvim_buf_get_name(bufnr),
-        bufnr = bufnr,
-        row = row + 1,
-        text = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1],
-      })
+      draft_id = render_draft(bufnr, row, draft_id, text)
+      line_drafts[bufnr] = line_drafts[bufnr] or {}
+      line_drafts[bufnr][draft_id] = text
+    elseif draft_id then
+      vim.api.nvim_buf_del_extmark(bufnr, draft_ns, draft_id)
+      line_drafts[bufnr][draft_id] = nil
+      draft_id = nil
     end
-    submit(session, assert(thread), text, screen_col)
-  end, function()
-    if anchor then
-      vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
-    end
-  end, thread and thread.exchanges[#thread.exchanges])
+  end
+
+  PromptInput:new({
+    on_submit = function(text, _, screen_col)
+      set_draft('')
+      if anchor then
+        local row = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, anchor, {})[1]
+        vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
+        thread = T.create({
+          path = vim.api.nvim_buf_get_name(bufnr),
+          bufnr = bufnr,
+          row = row + 1,
+          text = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1],
+        })
+      end
+      submit(session, assert(thread), text, screen_col)
+    end,
+    on_cancel = function()
+      if anchor and vim.api.nvim_buf_is_valid(bufnr) then
+        vim.api.nvim_buf_del_extmark(bufnr, ns, anchor)
+      end
+    end,
+    on_close = set_draft,
+    exchange = thread and thread.exchanges[#thread.exchanges],
+    initial = initial,
+  })
 end
 
 reply = function(thread)
@@ -1193,23 +1402,39 @@ end
 
 ---@param forward boolean
 local function step(forward)
-  local list = buffer_chips(vim.api.nvim_get_current_buf())
-  if #list == 0 then
+  local bufnr = vim.api.nvim_get_current_buf()
+  local stops = vim.tbl_map(function(chip)
+    return { row = chip:row(), thread = chip.thread }
+  end, buffer_chips(bufnr))
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, draft_ns, 0, -1, { details = true })) do
+    -- A row with a thread chip is already a stop (and prompts there reply)
+    if not mark[4].invalid and not chip_at(bufnr, mark[2]) then
+      stops[#stops + 1] = { row = mark[2] }
+    end
+  end
+  if #stops == 0 then
     vim.notify('No threads in this buffer', vim.log.levels.WARN, { title = 'Jean' })
     return
   end
+  table.sort(stops, function(a, b)
+    return a.row < b.row
+  end)
   local row = vim.api.nvim_win_get_cursor(0)[1] - 1
   local target
   if forward then
-    target = vim.iter(list):find(function(chip)
-      return chip:row() > row
-    end) or list[1]
+    target = vim.iter(stops):find(function(stop)
+      return stop.row > row
+    end) or stops[1]
   else
-    target = vim.iter(list):rev():find(function(chip)
-      return chip:row() < row
-    end) or list[#list]
+    target = vim.iter(stops):rev():find(function(stop)
+      return stop.row < row
+    end) or stops[#stops]
   end
-  M.jump(target.thread)
+  if target.thread then
+    M.jump(target.thread)
+  else
+    vim.api.nvim_win_set_cursor(0, { target.row + 1, 0 })
+  end
 end
 
 function M.next_thread()

@@ -74,6 +74,16 @@ local function chips(bufnr)
   end, vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true }))
 end
 
+---@param bufnr number
+---@return number[] 1-indexed rows carrying the JeanResponse line highlight
+local function tinted_rows(bufnr)
+  local ns = vim.api.nvim_create_namespace('jean.inline.response')
+  return vim.tbl_map(function(mark)
+    t.eq('JeanResponse', mark[4].line_hl_group)
+    return mark[2] + 1
+  end, vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true }))
+end
+
 ---@param thread Thread
 local function responses(thread)
   return vim.tbl_map(function(exchange)
@@ -164,7 +174,9 @@ t.test('replying in a thread adds an exchange to it only, shown in its float', f
   -- The float shows the whole history; `r` replies from it
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   require('jean').prev_thread()
-  t.eq({ 'first', '', 'answer 1', '', 'second', '', 'answer 2' }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+  t.eq({ 'first', '', 'answer 1', '', 'second', '', 'answer 2', '' }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+  -- The blank after a response is its tinted pad, so no untinted blank precedes the next prompt
+  t.eq({ 2, 3, 4, 6, 7, 8 }, tinted_rows(0))
   press('r')
   t.eq(win, vim.fn.win_getid(vim.fn.winnr('#')))
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'third' })
@@ -215,7 +227,7 @@ t.test('reply input shows the latest exchange above it', function()
   local context = vim.tbl_filter(function(winid)
     return winid ~= input
   end, all)[1]
-  t.eq({ 'second', '', 'answer second' }, window_lines(context))
+  t.eq({ 'second', '', 'answer second', '' }, window_lines(context))
   t.eq({ '' }, window_lines(input))
   local input_config, context_config = vim.api.nvim_win_get_config(input), vim.api.nvim_win_get_config(context)
   t.eq(input_config.col, context_config.col)
@@ -250,7 +262,7 @@ t.test('reply input shows the partial response of a streaming exchange', functio
   local context = vim.tbl_filter(function(winid)
     return winid ~= input
   end, floats())[1]
-  t.eq({ 'ask', '', 'so far' }, window_lines(context))
+  t.eq({ 'ask', '', 'so far', '' }, window_lines(context))
   press('q')
   t.eq(0, #floats())
   teardown()
@@ -263,6 +275,31 @@ t.test('a new thread input has no context', function()
   t.eq(1, #floats())
   press('q')
   t.eq(0, #floats())
+  teardown()
+end)
+
+t.test('a float opened relative to the cursor lands on it after the input grows', function()
+  setup()
+  open_file({ 'one' })
+  require('jean').prompt_inline()
+  local input = vim.api.nvim_get_current_win()
+  -- A completion accept inserts past the input's edge, and the completion plugin
+  -- places its menu (validating the cursor, which scrolls the 1-row input) before
+  -- the input resizes
+  local text = string.rep('x', 40)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { text })
+  vim.api.nvim_win_set_cursor(input, { 1, #text - 1 })
+  vim.fn.wincol()
+  vim.cmd.doautocmd('TextChanged')
+  local menu = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), false, {
+    relative = 'cursor',
+    row = 0,
+    col = 0,
+    width = 1,
+    height = 1,
+  })
+  local pos = vim.fn.screenpos(input, 1, #text)
+  t.eq({ pos.row, pos.col }, vim.fn.win_screenpos(menu))
   teardown()
 end)
 
@@ -543,6 +580,367 @@ t.test('chip previews the latest message of the thread', function()
   for _, label in ipairs(chips(bufnr)) do
     t.eq(nil, label:find('[jean thread', 1, true))
   end
+  teardown()
+end)
+
+---Open the prompt on `row`, optionally type `text`, and cancel it
+---@param row number 1-based
+---@param text? string
+---@return string[] the prompt's lines when it opened
+local function draft_on(row, text)
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  require('jean').prompt_inline()
+  local opened = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  if text then
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.split(text, '\n'))
+  end
+  press('<esc>')
+  return opened
+end
+
+t.test('cancelled prompt keeps its draft for the same line, with the cursor at the end', function()
+  setup()
+  open_file({ 'one', 'two' })
+  t.eq({ '' }, draft_on(1, 'half typed\nthought'))
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  t.eq({ 'half typed', 'thought' }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+  t.eq({ 2, 7 }, vim.api.nvim_win_get_cursor(0))
+  t.eq(2, vim.api.nvim_win_get_height(0))
+  teardown()
+end)
+
+t.test('drafts on different lines are separate', function()
+  setup()
+  open_file({ 'one', 'two' })
+  draft_on(1, 'draft one')
+  draft_on(2, 'draft two')
+  t.eq({ 'draft one' }, draft_on(1))
+  t.eq({ 'draft two' }, draft_on(2))
+  teardown()
+end)
+
+t.test('a draft follows its line when lines are inserted above it', function()
+  setup()
+  local bufnr = open_file({ 'one', 'two' })
+  draft_on(2, 'draft two')
+  vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { 'new a', 'new b' })
+  t.eq({ '' }, draft_on(2))
+  t.eq({ 'draft two' }, draft_on(4))
+  teardown()
+end)
+
+t.test('submitting clears the draft; closing empty clears it too', function()
+  setup()
+  open_file({ 'one', 'two' })
+  local win = vim.api.nvim_get_current_win()
+  draft_on(1, 'draft')
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  press('<cr>')
+  back_to(win)
+  t.eq({ '' }, draft_on(2))
+
+  draft_on(2, 'to be emptied')
+  draft_on(2, '')
+  t.eq({ '' }, draft_on(2))
+  teardown()
+end)
+
+t.test('a draft survives losing focus and is dropped with its buffer', function()
+  setup()
+  local bufnr = open_file({ 'one' })
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'unfinished' })
+  vim.cmd.wincmd('p')
+  t.flush()
+  -- Losing focus cancels: the prompt's anchor mark goes, the draft stays
+  t.eq({}, chips(bufnr))
+  t.eq({ 'unfinished' }, draft_on(1))
+  vim.cmd('bwipeout! ' .. bufnr)
+  teardown()
+end)
+
+t.test('a draft goes with its line when the line is deleted', function()
+  setup()
+  local bufnr = open_file({ 'one', 'two', 'three' })
+  draft_on(2, 'draft two')
+  vim.api.nvim_buf_set_lines(bufnr, 1, 2, false, {})
+  t.eq({ '' }, draft_on(1))
+  t.eq({ '' }, draft_on(2))
+  teardown()
+end)
+
+t.test('reply drafts are per thread', function()
+  local Fake = setup()
+  open_file({ 'one', 'two' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  back_to(win)
+  ask(2, 'second')
+  back_to(win)
+  local provider = Fake.instances[1]
+  provider:emit({ type = 'text', text = 'answer 1' })
+  provider:emit({ type = 'done' })
+  t.flush()
+  provider:emit({ type = 'text', text = 'answer 2' })
+  provider:emit({ type = 'done' })
+  t.flush()
+
+  draft_on(1, 'reply to first')
+  t.eq({ '' }, draft_on(2))
+  t.eq({ 'reply to first' }, draft_on(1))
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  press('<cr>')
+  back_to(win)
+  t.eq({ '' }, draft_on(1))
+  teardown()
+end)
+
+---@param bufnr number
+---@return string[] draft chip labels, in row order, skipping invalidated ones
+local function draft_chips(bufnr)
+  local ns = vim.api.nvim_create_namespace('jean.inline.drafts')
+  local labels = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })) do
+    if not mark[4].invalid then
+      labels[#labels + 1] = mark[4].virt_text[1][1]
+    end
+  end
+  return labels
+end
+
+t.test('a cancelled prompt shows a draft chip that follows its line', function()
+  setup()
+  local bufnr = open_file({ 'one', 'two' })
+  draft_on(2, 'half  typed\nthought')
+  t.eq({ ' ✎ draft: half typed thought' }, draft_chips(bufnr))
+  vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { 'new' })
+  local ns = vim.api.nvim_create_namespace('jean.inline.drafts')
+  t.eq(2, vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, {})[1][2])
+  draft_on(3, 'edited')
+  t.eq({ ' ✎ draft: edited' }, draft_chips(bufnr))
+  teardown()
+end)
+
+t.test('a draft chip goes when the draft is submitted, emptied or its line deleted', function()
+  setup()
+  local bufnr = open_file({ 'one', 'two', 'three' })
+  local win = vim.api.nvim_get_current_win()
+  draft_on(1, 'draft')
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  press('<cr>')
+  back_to(win)
+  t.eq({}, draft_chips(bufnr))
+  t.eq(1, #chips(bufnr))
+
+  draft_on(2, 'to be emptied')
+  draft_on(2, '')
+  t.eq({}, draft_chips(bufnr))
+
+  draft_on(3, 'doomed')
+  t.eq(1, #draft_chips(bufnr))
+  vim.api.nvim_buf_set_lines(bufnr, 2, 3, false, {})
+  t.eq({}, draft_chips(bufnr))
+  teardown()
+end)
+
+t.test('a reply draft marks its thread chip', function()
+  local Fake = setup()
+  local bufnr = open_file({ 'one' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  back_to(win)
+  local provider = Fake.instances[1]
+  provider:emit({ type = 'text', text = 'answer' })
+  provider:emit({ type = 'done' })
+  t.flush()
+  t.eq({ ' ● answer' }, chips(bufnr))
+
+  draft_on(1, 'more')
+  t.eq({ ' ● ✎ answer' }, chips(bufnr))
+  draft_on(1, '')
+  t.eq({ ' ● answer' }, chips(bufnr))
+  teardown()
+end)
+
+t.test('next and prev thread also stop on draft lines', function()
+  local Fake = setup()
+  open_file({ 'one', 'two', 'three', 'four' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  back_to(win)
+  Fake.instances[1]:emit({ type = 'done' })
+  t.flush()
+  draft_on(3, 'draft')
+
+  local function cursor_after(motion)
+    require('jean')[motion]()
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    back_to(win)
+    return row
+  end
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  t.eq(3, cursor_after('next_thread'))
+  t.eq(1, cursor_after('next_thread'))
+  t.eq(3, cursor_after('prev_thread'))
+  t.eq(1, cursor_after('prev_thread'))
+  teardown()
+end)
+
+t.test('closing a reply prompt after its thread chip went does not error', function()
+  local Fake = setup()
+  local bufnr = open_file({ 'one' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  back_to(win)
+  Fake.instances[1]:emit({ type = 'done' })
+  t.flush()
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  require('jean').prompt_inline()
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'pending reply' })
+  -- The chip is dropped on unload; the buffer itself stays valid
+  vim.api.nvim_exec_autocmds('BufUnload', { buffer = bufnr })
+  t.eq({}, chips(bufnr))
+  press('<esc>')
+  teardown()
+end)
+
+t.test('a draft on a thread row is not a separate stop', function()
+  local Fake = setup()
+  local bufnr = open_file({ 'one', 'two', 'three', 'four' })
+  local win = vim.api.nvim_get_current_win()
+  draft_on(2, 'draft')
+  draft_on(4, 'other')
+  ask(1, 'first')
+  back_to(win)
+  Fake.instances[1]:emit({ type = 'done' })
+  t.flush()
+  -- Joining moves the draft onto the thread's row
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.cmd('normal! J')
+  t.eq(2, #draft_chips(bufnr))
+
+  local function cursor_after(motion)
+    require('jean')[motion]()
+    back_to(win)
+    return vim.api.nvim_win_get_cursor(win)[1]
+  end
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  t.eq(1, cursor_after('next_thread'))
+  t.eq(true, chips(bufnr)[1] ~= nil)
+  t.eq(3, cursor_after('next_thread'))
+  t.eq(1, cursor_after('prev_thread'))
+  t.eq(3, cursor_after('prev_thread'))
+  teardown()
+end)
+
+---@param groups table<string, number|nil> bg by highlight group
+---@param fg? number
+---@param background 'light'|'dark'
+---@return string hex JeanResponse's computed bg
+local function response_hex(groups, fg, background)
+  vim.o.background = background
+  for name in pairs({ Normal = 1, NormalFloat = 1, ColorColumn = 1 }) do
+    vim.api.nvim_set_hl(0, name, { bg = groups[name], fg = name == 'Normal' and fg or nil })
+  end
+  return ('#%06x'):format(require('jean.color').response_bg())
+end
+
+t.test('response bg: darker than Normal and NormalFloat on dark schemes', function()
+  t.eq('#2c3748', response_hex({ Normal = 0x334152, NormalFloat = 0x3a4b5c }, 0xcdd6e4, 'dark'))
+  local tokyo = response_hex({ Normal = 0x1a1b26, NormalFloat = 0x16161e }, 0xc0caf5, 'dark')
+  t.eq('#121116', tokyo)
+end)
+
+t.test('response bg: splits NormalFloat and ColorColumn on light schemes', function()
+  t.eq('#d9dde5', response_hex({ Normal = 0xeff1f5, NormalFloat = 0xe6e9ef, ColorColumn = 0xccd0da }, 0x4c4f69, 'light'))
+  -- A ColorColumn that is about the same as NormalFloat falls back to a step toward the foreground
+  t.eq(
+    '#dadde4',
+    response_hex({ Normal = 0xeff1f5, NormalFloat = 0xe6e9ef, ColorColumn = 0xe8ebf0 }, 0x4c4f69, 'light')
+  )
+end)
+
+---@return string
+local function jean_response_hex()
+  return ('#%06x'):format(vim.api.nvim_get_hl(0, { name = 'JeanResponse', link = false }).bg)
+end
+
+t.test('JeanResponse follows the colorscheme but never replaces a user definition', function()
+  vim.cmd('hi clear JeanResponse')
+  response_hex({ Normal = 0x334152, NormalFloat = 0x3a4b5c }, 0xcdd6e4, 'dark')
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#2c3748', jean_response_hex())
+  response_hex({ Normal = 0xeff1f5, NormalFloat = 0xe6e9ef, ColorColumn = 0xccd0da }, 0x4c4f69, 'light')
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#d9dde5', jean_response_hex())
+
+  vim.api.nvim_set_hl(0, 'JeanResponse', { bg = 0x123456 })
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#123456', jean_response_hex())
+
+  vim.cmd('hi clear JeanResponse')
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#d9dde5', jean_response_hex())
+end)
+
+---Highlight groups of the statuscolumn cells on a row of a mini or context window
+---@param winid number
+---@param lnum number
+---@return string[]
+local function statuscolumn_groups(winid, lnum)
+  local result = vim.api.nvim_eval_statusline(vim.wo[winid].statuscolumn, {
+    winid = winid,
+    use_statuscol_lnum = lnum,
+    highlights = true,
+  })
+  return vim.tbl_map(function(hl)
+    return hl.group
+  end, result.highlights)
+end
+
+t.test('the reply context tints agent output rows only', function()
+  reply_input_with_history()
+  local input = vim.api.nvim_get_current_win()
+  local context = vim.tbl_filter(function(winid)
+    return winid ~= input
+  end, floats())[1]
+  t.eq({ 'second', '', 'answer second', '' }, window_lines(context))
+  t.eq({ 2, 3, 4 }, tinted_rows(vim.api.nvim_win_get_buf(context)))
+  t.eq({ 'JeanResponseCaret', 'JeanResponse' }, statuscolumn_groups(context, 4))
+  teardown()
+end)
+
+t.test('the mini tints output and error rows, not prompts or the waiting line', function()
+  local Fake = setup()
+  open_file({ 'one', 'two' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  local mini = vim.api.nvim_get_current_win()
+  local bufnr = vim.api.nvim_win_get_buf(mini)
+  t.eq({}, tinted_rows(bufnr))
+  back_to(win)
+  local provider = Fake.instances[1]
+  provider:emit({ type = 'text', text = 'answer 1' })
+  t.flush()
+  require('jean').prev_thread()
+  mini = vim.api.nvim_get_current_win()
+  bufnr = vim.api.nvim_win_get_buf(mini)
+  t.eq({ 'first', '', 'answer 1', '' }, vim.list_slice(window_lines(mini), 1, 4))
+  t.eq({ 2, 3, 4 }, tinted_rows(bufnr))
+  t.eq({ 'JeanPromptCaret', 'LineNr' }, statuscolumn_groups(mini, 1))
+  t.eq({ 'JeanResponseCaret', 'JeanResponse' }, statuscolumn_groups(mini, 3))
+  t.eq({ 'JeanResponseCaret', 'JeanResponse' }, statuscolumn_groups(mini, 4))
+  t.eq({ 'LineNr', 'LineNr' }, statuscolumn_groups(mini, 5))
+  provider:emit({ type = 'done' })
+  t.flush()
+  t.eq({ 'first', '', 'answer 1', '' }, window_lines(mini))
+  t.eq({ 2, 3, 4 }, tinted_rows(bufnr))
+  t.eq('first', window_lines(mini)[1])
   teardown()
 end)
 
