@@ -10,6 +10,7 @@ local NOTIFY_MAX_LINES = 5
 local NOTIFY_MAX_CHARS = 200
 local WATCH_DEBOUNCE_MS = 100
 
+local Color = require('jean.color')
 local T = require('jean.threads')
 
 local ns = vim.api.nvim_create_namespace('jean.inline')
@@ -33,9 +34,36 @@ local CARET_WIDTH = vim.fn.strdisplaywidth(CARET) + 3
 local CARET_PADDING = string.rep(' ', vim.fn.strdisplaywidth(CARET))
 
 vim.api.nvim_set_hl(0, 'JeanPromptCaret', { link = 'PmenuSel', default = true })
-vim.api.nvim_set_hl(0, 'JeanResponseCaret', { link = 'Pmenu', default = true })
+vim.api.nvim_set_hl(0, 'JeanResponseCaret', { link = 'JeanResponse', default = true })
 vim.api.nvim_set_hl(0, 'JeanChip', { link = 'DiagnosticVirtualTextInfo', default = true })
 vim.api.nvim_set_hl(0, 'JeanChipSelected', { link = 'PmenuSel', default = true })
+
+local response_bg_set
+
+---Define JeanResponse unless the user or colorscheme did; a value jean set earlier is recomputed
+local function update_response_hl()
+  local current = vim.api.nvim_get_hl(0, { name = 'JeanResponse', link = true })
+  if next(current) ~= nil and current.bg ~= response_bg_set then
+    return
+  end
+  response_bg_set = Color.response_bg()
+  vim.api.nvim_set_hl(0, 'JeanResponse', { bg = response_bg_set })
+end
+
+update_response_hl()
+vim.api.nvim_create_autocmd('ColorScheme', { group = augroup, callback = update_response_hl })
+
+local response_ns = vim.api.nvim_create_namespace('jean.inline.response')
+
+---Tint agent output rows of a mini or context buffer
+---@param bufnr number
+---@param output_rows table<number, true> 1-indexed buffer lines
+local function tint_output(bufnr, output_rows)
+  vim.api.nvim_buf_clear_namespace(bufnr, response_ns, 0, -1)
+  for row in pairs(output_rows) do
+    vim.api.nvim_buf_set_extmark(bufnr, response_ns, row - 1, 0, { line_hl_group = 'JeanResponse' })
+  end
+end
 
 ---@type JeanMini
 local Mini
@@ -645,6 +673,7 @@ end
 ---@field above boolean
 ---@field max_height number
 ---@field prompt_rows table<number, 'start'|'rest'> buffer lines holding a prompt
+---@field output_rows table<number, true> buffer lines holding agent output
 ---@field input number[] first and last line of the latest prompt
 ---@field closed boolean
 ---@field following boolean scroll to the latest content on refresh until the user moves the cursor
@@ -664,11 +693,28 @@ function Mini:_lines()
   local thread = chip.thread
   local lines = {}
   local prompt_rows = {}
-  local function add(text)
-    if #lines > 0 then
+  local output_rows = {}
+  local padded = false
+  ---@param text string
+  ---@param output? boolean agent output, as opposed to a prompt or a status line
+  local function add(text, output)
+    local first = #lines + 1
+    if #lines > 0 and not padded then
       lines[#lines + 1] = ''
     end
+    padded = false
     vim.list_extend(lines, vim.split(text, '\n'))
+    if output then
+      for row = first, #lines do
+        output_rows[row] = true
+      end
+    end
+  end
+  ---Close a run of output with a tinted blank row that also separates it from what follows
+  local function pad_output()
+    lines[#lines + 1] = ''
+    output_rows[#lines] = true
+    padded = true
   end
 
   for _, exchange in ipairs(thread.exchanges) do
@@ -679,10 +725,13 @@ function Mini:_lines()
     end
     self.input = { first, #lines }
     for _, block in ipairs(exchange.blocks) do
-      add(block.text)
+      add(block.text, true)
     end
     if exchange.error then
-      add(exchange.error)
+      add(exchange.error, true)
+    end
+    if #exchange.blocks > 0 or exchange.error then
+      pad_output()
     end
     if exchange.status == 'queued' or exchange.status == 'running' then
       add(exchange.status == 'running' and chip.frame or CHIP_QUEUED)
@@ -692,6 +741,7 @@ function Mini:_lines()
     add(CHIP_DETACHED .. ' detached from: ' .. thread.anchor_text)
   end
   self.prompt_rows = prompt_rows
+  self.output_rows = output_rows
   return lines
 end
 
@@ -712,6 +762,7 @@ function Mini:refresh()
   vim.bo[self.bufnr].modifiable = true
   vim.api.nvim_buf_set_lines(self.bufnr, 0, -1, false, self:_lines())
   vim.bo[self.bufnr].modifiable = false
+  tint_output(self.bufnr, self.output_rows)
   self:resize()
   if self.following then
     vim.api.nvim_win_call(self.winid, function()
@@ -751,6 +802,7 @@ function Mini:new(chip, screen_row, screen_col, at_input)
     closed = false,
     following = true,
     prompt_rows = {},
+    output_rows = {},
     input = { 1, 1 },
     leaving = false,
     screen_row = screen_row,
@@ -853,6 +905,7 @@ end
 ---@field width number including the caret strip
 ---@field height number
 ---@field prompt_rows table<number, 'start'|'rest'>
+---@field output_rows table<number, true>
 
 ---@type table<number, JeanPromptContext> by window id
 local contexts = {}
@@ -860,18 +913,27 @@ local contexts = {}
 local CONTEXT_MAX_HEIGHT_RATIO = 0.4
 
 ---@param exchange ThreadExchange
----@return string[] lines, table<number, 'start'|'rest'> prompt_rows
+---@return string[] lines, table<number, 'start'|'rest'> prompt_rows, table<number, true> output_rows
 local function exchange_lines(exchange)
   local lines = vim.split(exchange.prompt, '\n')
   local prompt_rows = {}
+  local output_rows = {}
   for row = 1, #lines do
     prompt_rows[row] = row == 1 and 'start' or 'rest'
   end
   for _, block in ipairs(exchange.blocks) do
     lines[#lines + 1] = ''
-    vim.list_extend(lines, vim.split(block.text, '\n'))
+    output_rows[#lines] = true
+    for _, text in ipairs(vim.split(block.text, '\n')) do
+      lines[#lines + 1] = text
+      output_rows[#lines] = true
+    end
   end
-  return lines, prompt_rows
+  if #exchange.blocks > 0 then
+    lines[#lines + 1] = ''
+    output_rows[#lines] = true
+  end
+  return lines, prompt_rows, output_rows
 end
 
 ---Open the context float, unfocused and scrolled to its end; it is placed by `resize_float`
@@ -879,7 +941,7 @@ end
 ---@param max_height number rows available to the context and the input together
 ---@return JeanPromptContext|nil nil when there is no room for it above one input row
 local function open_context(exchange, max_height)
-  local lines, prompt_rows = exchange_lines(exchange)
+  local lines, prompt_rows, output_rows = exchange_lines(exchange)
   local text_width = 0
   for _, line in ipairs(lines) do
     text_width = math.max(text_width, vim.fn.strdisplaywidth(line))
@@ -896,6 +958,7 @@ local function open_context(exchange, max_height)
   vim.bo[bufnr].bufhidden = 'wipe'
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   vim.bo[bufnr].modifiable = false
+  tint_output(bufnr, output_rows)
   local winid = vim.api.nvim_open_win(bufnr, false, {
     relative = 'editor',
     style = 'minimal',
@@ -919,7 +982,14 @@ local function open_context(exchange, max_height)
     vim.cmd.normal({ 'zb', bang = true })
   end)
 
-  local context = { bufnr = bufnr, winid = winid, width = width + CARET_WIDTH, height = height, prompt_rows = prompt_rows }
+  local context = {
+    bufnr = bufnr,
+    winid = winid,
+    width = width + CARET_WIDTH,
+    height = height,
+    prompt_rows = prompt_rows,
+    output_rows = output_rows,
+  }
   contexts[winid] = context
   return context
 end
@@ -1186,13 +1256,22 @@ vim.api.nvim_create_autocmd('BufWipeout', {
 
 local M = {}
 
----Statuscolumn of a mini window: the caret strip marks each prompt as user input
+---Statuscolumn of a mini window: the caret strip marks each prompt as user input, and agent
+---output keeps its tint through the strip and the gap
 ---@return string
 function M._mini_statuscolumn()
-  local kind = (minis[vim.g.statusline_winid] or contexts[vim.g.statusline_winid]).prompt_rows[vim.v.lnum]
+  local window = minis[vim.g.statusline_winid] or contexts[vim.g.statusline_winid]
+  local kind = window.prompt_rows[vim.v.lnum]
   local caret = kind == 'start' and vim.v.virtnum == 0 and CARET or CARET_PADDING
-  return (kind and '%#JeanPromptCaret#' or '%#JeanResponseCaret#') .. ' ' .. caret .. ' %* '
+  if kind then
+    return '%#JeanPromptCaret# ' .. caret .. ' %* '
+  end
+  if window.output_rows[vim.v.lnum] then
+    return '%#JeanResponseCaret# ' .. caret .. ' %#JeanResponse# '
+  end
+  return '%* ' .. caret .. ' %* '
 end
+
 
 ---Open the prompt input at the cursor: a reply in `thread`, or a new thread on the cursor line
 ---@param thread? Thread

@@ -74,6 +74,16 @@ local function chips(bufnr)
   end, vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true }))
 end
 
+---@param bufnr number
+---@return number[] 1-indexed rows carrying the JeanResponse line highlight
+local function tinted_rows(bufnr)
+  local ns = vim.api.nvim_create_namespace('jean.inline.response')
+  return vim.tbl_map(function(mark)
+    t.eq('JeanResponse', mark[4].line_hl_group)
+    return mark[2] + 1
+  end, vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true }))
+end
+
 ---@param thread Thread
 local function responses(thread)
   return vim.tbl_map(function(exchange)
@@ -164,7 +174,9 @@ t.test('replying in a thread adds an exchange to it only, shown in its float', f
   -- The float shows the whole history; `r` replies from it
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   require('jean').prev_thread()
-  t.eq({ 'first', '', 'answer 1', '', 'second', '', 'answer 2' }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+  t.eq({ 'first', '', 'answer 1', '', 'second', '', 'answer 2', '' }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+  -- The blank after a response is its tinted pad, so no untinted blank precedes the next prompt
+  t.eq({ 2, 3, 4, 6, 7, 8 }, tinted_rows(0))
   press('r')
   t.eq(win, vim.fn.win_getid(vim.fn.winnr('#')))
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'third' })
@@ -215,7 +227,7 @@ t.test('reply input shows the latest exchange above it', function()
   local context = vim.tbl_filter(function(winid)
     return winid ~= input
   end, all)[1]
-  t.eq({ 'second', '', 'answer second' }, window_lines(context))
+  t.eq({ 'second', '', 'answer second', '' }, window_lines(context))
   t.eq({ '' }, window_lines(input))
   local input_config, context_config = vim.api.nvim_win_get_config(input), vim.api.nvim_win_get_config(context)
   t.eq(input_config.col, context_config.col)
@@ -250,7 +262,7 @@ t.test('reply input shows the partial response of a streaming exchange', functio
   local context = vim.tbl_filter(function(winid)
     return winid ~= input
   end, floats())[1]
-  t.eq({ 'ask', '', 'so far' }, window_lines(context))
+  t.eq({ 'ask', '', 'so far', '' }, window_lines(context))
   press('q')
   t.eq(0, #floats())
   teardown()
@@ -823,6 +835,112 @@ t.test('a draft on a thread row is not a separate stop', function()
   t.eq(3, cursor_after('next_thread'))
   t.eq(1, cursor_after('prev_thread'))
   t.eq(3, cursor_after('prev_thread'))
+  teardown()
+end)
+
+---@param groups table<string, number|nil> bg by highlight group
+---@param fg? number
+---@param background 'light'|'dark'
+---@return string hex JeanResponse's computed bg
+local function response_hex(groups, fg, background)
+  vim.o.background = background
+  for name in pairs({ Normal = 1, NormalFloat = 1, ColorColumn = 1 }) do
+    vim.api.nvim_set_hl(0, name, { bg = groups[name], fg = name == 'Normal' and fg or nil })
+  end
+  return ('#%06x'):format(require('jean.color').response_bg())
+end
+
+t.test('response bg: darker than Normal and NormalFloat on dark schemes', function()
+  t.eq('#2c3748', response_hex({ Normal = 0x334152, NormalFloat = 0x3a4b5c }, 0xcdd6e4, 'dark'))
+  local tokyo = response_hex({ Normal = 0x1a1b26, NormalFloat = 0x16161e }, 0xc0caf5, 'dark')
+  t.eq('#121116', tokyo)
+end)
+
+t.test('response bg: splits NormalFloat and ColorColumn on light schemes', function()
+  t.eq('#d9dde5', response_hex({ Normal = 0xeff1f5, NormalFloat = 0xe6e9ef, ColorColumn = 0xccd0da }, 0x4c4f69, 'light'))
+  -- A ColorColumn that is about the same as NormalFloat falls back to a step toward the foreground
+  t.eq(
+    '#dadde4',
+    response_hex({ Normal = 0xeff1f5, NormalFloat = 0xe6e9ef, ColorColumn = 0xe8ebf0 }, 0x4c4f69, 'light')
+  )
+end)
+
+---@return string
+local function jean_response_hex()
+  return ('#%06x'):format(vim.api.nvim_get_hl(0, { name = 'JeanResponse', link = false }).bg)
+end
+
+t.test('JeanResponse follows the colorscheme but never replaces a user definition', function()
+  vim.cmd('hi clear JeanResponse')
+  response_hex({ Normal = 0x334152, NormalFloat = 0x3a4b5c }, 0xcdd6e4, 'dark')
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#2c3748', jean_response_hex())
+  response_hex({ Normal = 0xeff1f5, NormalFloat = 0xe6e9ef, ColorColumn = 0xccd0da }, 0x4c4f69, 'light')
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#d9dde5', jean_response_hex())
+
+  vim.api.nvim_set_hl(0, 'JeanResponse', { bg = 0x123456 })
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#123456', jean_response_hex())
+
+  vim.cmd('hi clear JeanResponse')
+  vim.cmd.doautocmd('ColorScheme')
+  t.eq('#d9dde5', jean_response_hex())
+end)
+
+---Highlight groups of the statuscolumn cells on a row of a mini or context window
+---@param winid number
+---@param lnum number
+---@return string[]
+local function statuscolumn_groups(winid, lnum)
+  local result = vim.api.nvim_eval_statusline(vim.wo[winid].statuscolumn, {
+    winid = winid,
+    use_statuscol_lnum = lnum,
+    highlights = true,
+  })
+  return vim.tbl_map(function(hl)
+    return hl.group
+  end, result.highlights)
+end
+
+t.test('the reply context tints agent output rows only', function()
+  reply_input_with_history()
+  local input = vim.api.nvim_get_current_win()
+  local context = vim.tbl_filter(function(winid)
+    return winid ~= input
+  end, floats())[1]
+  t.eq({ 'second', '', 'answer second', '' }, window_lines(context))
+  t.eq({ 2, 3, 4 }, tinted_rows(vim.api.nvim_win_get_buf(context)))
+  t.eq({ 'JeanResponseCaret', 'JeanResponse' }, statuscolumn_groups(context, 4))
+  teardown()
+end)
+
+t.test('the mini tints output and error rows, not prompts or the waiting line', function()
+  local Fake = setup()
+  open_file({ 'one', 'two' })
+  local win = vim.api.nvim_get_current_win()
+  ask(1, 'first')
+  local mini = vim.api.nvim_get_current_win()
+  local bufnr = vim.api.nvim_win_get_buf(mini)
+  t.eq({}, tinted_rows(bufnr))
+  back_to(win)
+  local provider = Fake.instances[1]
+  provider:emit({ type = 'text', text = 'answer 1' })
+  t.flush()
+  require('jean').prev_thread()
+  mini = vim.api.nvim_get_current_win()
+  bufnr = vim.api.nvim_win_get_buf(mini)
+  t.eq({ 'first', '', 'answer 1', '' }, vim.list_slice(window_lines(mini), 1, 4))
+  t.eq({ 2, 3, 4 }, tinted_rows(bufnr))
+  t.eq({ 'JeanPromptCaret', 'LineNr' }, statuscolumn_groups(mini, 1))
+  t.eq({ 'JeanResponseCaret', 'JeanResponse' }, statuscolumn_groups(mini, 3))
+  t.eq({ 'JeanResponseCaret', 'JeanResponse' }, statuscolumn_groups(mini, 4))
+  t.eq({ 'LineNr', 'LineNr' }, statuscolumn_groups(mini, 5))
+  provider:emit({ type = 'done' })
+  t.flush()
+  t.eq({ 'first', '', 'answer 1', '' }, window_lines(mini))
+  t.eq({ 2, 3, 4 }, tinted_rows(bufnr))
+  t.eq('first', window_lines(mini)[1])
   teardown()
 end)
 
